@@ -1,0 +1,6 @@
+{
+  "name": "SoleCount",
+  "description": "Offline-first retail footwear floor inventory tracker with EAN/UPC camera barcode scanning, size-level stock actions, batch entry, and month-end Excel export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">SoleCount</string>
+    <string name="offline_ready">Offline Ready</string>
+    <string name="tab_stock">Stock</string>
+    <string name="tab_add_stock">Add Stock</string>
+    <string name="tab_month_end">Month-End</string>
+    <string name="scan_barcode">Scan Barcode</string>
+    <string name="search_hint">Article, color, size, or barcode…</string>
+    <string name="load_sample_stock">Load Sample Stock</string>
+    <string name="undo">Undo</string>
+</resources>
