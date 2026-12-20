@@ -101,7 +101,11 @@ fun SoleCountApp(viewModel: InventoryViewModel = viewModel()) {
         }
     }
 
-    if (state.activeTab != MainTab.STOCK && state.scannerMode == null) {
+    if (state.scannerMode == null && state.activeTab == MainTab.STOCK && state.selectedArticleNumber != null) {
+        BackHandler {
+            viewModel.selectArticle(null)
+        }
+    } else if (state.activeTab != MainTab.STOCK && state.scannerMode == null) {
         BackHandler {
             viewModel.selectTab(MainTab.STOCK)
         }
@@ -145,42 +149,37 @@ fun SoleCountApp(viewModel: InventoryViewModel = viewModel()) {
                             MainTab.STOCK -> StockScreen(
                                 summary = state.summary,
                                 articleGroups = state.filteredArticleGroups,
-                                expandedArticles = state.expandedArticles,
+                                selectedArticleNumber = state.selectedArticleNumber,
                                 hasAnyStock = state.allSizes.isNotEmpty(),
                                 searchQuery = state.searchQuery,
                                 selectedFilter = state.selectedFilter,
                                 onSearchQueryChange = viewModel::updateSearchQuery,
                                 onSelectFilter = viewModel::selectFilter,
-                                onToggleArticleExpanded = viewModel::toggleArticleExpanded,
+                                onSelectArticle = viewModel::selectArticle,
                                 onAddStockForArticle = viewModel::openAddStockForArticle,
                                 onScanBarcodeClick = { viewModel.openScanner(ScannerMode.FloorLookup) },
                                 onSellOne = viewModel::sellOne,
+                                onReturnOne = viewModel::customerReturnOne,
                                 onOpenSizeActions = viewModel::openSizeSheet,
                                 onLoadSampleStock = viewModel::loadSampleStock,
-                                onNavigateToAddStock = {
-                                    viewModel.openManualAddForm()
-                                    viewModel.selectTab(MainTab.ADD_STOCK)
-                                }
+                                onNavigateToAddStock = { viewModel.selectTab(MainTab.ADD_STOCK) }
                             )
 
                             MainTab.ADD_STOCK -> AddStockScreen(
-                                state = state.batchEntry,
+                                state = state.staging,
                                 distinctArticles = state.distinctArticles,
-                                onToggleManualForm = viewModel::toggleManualAddForm,
+                                distinctSizes = state.distinctSizes,
+                                distinctColors = state.distinctColors,
+                                isBusy = state.isBusy,
                                 onScanFromAddTab = { viewModel.openScanner(ScannerMode.AddStockLookup) },
-                                onArticleChange = viewModel::updateBatchArticle,
-                                onColorChange = viewModel::updateBatchColor,
-                                onToggleSize = viewModel::toggleBatchSize,
-                                onAdjustQuantity = viewModel::adjustBatchQuantity,
-                                onDecrementAllSelected = viewModel::decrementAllSelectedBatchSizes,
-                                onIncrementAllSelected = viewModel::incrementAllSelectedBatchSizes,
-                                onUpdateBarcode = viewModel::updateBatchBarcode,
-                                onScanBarcodeForSize = { uk ->
-                                    viewModel.openScanner(ScannerMode.BatchEntrySize(uk))
-                                },
-                                onQuickFillUk6To10 = viewModel::quickFillBatchUk6To10,
-                                onReset = viewModel::resetBatchEntry,
-                                onSave = viewModel::saveBatchEntry
+                                onDraftArticleChange = viewModel::updateDraftArticle,
+                                onDraftSizeChange = viewModel::updateDraftSizeText,
+                                onDraftColorChange = viewModel::updateDraftColor,
+                                onClearDraftBarcode = viewModel::clearDraftBarcode,
+                                onAddDraftEntry = viewModel::addDraftEntryToStagingList,
+                                onAdjustStagedQuantity = viewModel::adjustStagedQuantity,
+                                onRemoveStagedItem = viewModel::removeStagedItem,
+                                onCommitStagedToStock = viewModel::commitStagedListToStock
                             )
 
                             MainTab.MONTH_END -> MonthEndScreen(
@@ -324,11 +323,9 @@ fun SoleCountApp(viewModel: InventoryViewModel = viewModel()) {
                 is ScannerMode.FloorLookup ->
                     "Scan Shoebox Barcode" to "Instantly locates item & opens floor actions"
                 is ScannerMode.AddStockLookup ->
-                    "Scan to Add Stock" to "Pre-fills article, color & size for quick inward"
+                    "Scan to Stage Stock" to "Adds matched item to your temporary stock list"
                 is ScannerMode.LinkExistingSize ->
                     "Link EAN / UPC Barcode" to "${scannerMode.key.articleNumber} ${scannerMode.key.color} • UK ${scannerMode.key.sizeUk}"
-                is ScannerMode.BatchEntrySize ->
-                    "Scan Box Barcode" to "Assigning EAN / UPC to UK ${scannerMode.sizeUk}"
             }
             BarcodeScannerOverlay(
                 title = scanTitle,

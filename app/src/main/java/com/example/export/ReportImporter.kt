@@ -289,7 +289,7 @@ object ReportImporter {
             .trim()
         val asDouble = cleaned.toDoubleOrNull() ?: return null
         val asInt = asDouble.toInt()
-        return if (asInt in 5..12) asInt else null
+        return if (asInt in 1..60) asInt else null
     }
 
     private fun parseIntCell(raw: String?): Int {

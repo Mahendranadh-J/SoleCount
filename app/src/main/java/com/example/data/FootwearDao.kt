@@ -25,6 +25,9 @@ interface FootwearDao {
     @Query("SELECT * FROM footwear_sizes WHERE articleNumber = :articleNumber AND color = :color AND sizeUk = :sizeUk LIMIT 1")
     suspend fun findByKey(articleNumber: String, color: String, sizeUk: Int): FootwearSizeEntity?
 
+    @Query("SELECT * FROM footwear_sizes WHERE LOWER(articleNumber) = LOWER(:articleNumber) AND LOWER(color) = LOWER(:color) AND sizeUk = :sizeUk LIMIT 1")
+    suspend fun findByKeyIgnoreCase(articleNumber: String, color: String, sizeUk: Int): FootwearSizeEntity?
+
     @Query("SELECT * FROM footwear_sizes WHERE barcode = :barcode AND barcode != ''")
     suspend fun findByBarcode(barcode: String): List<FootwearSizeEntity>
 
@@ -102,6 +105,40 @@ interface FootwearDao {
                         sizeUk = entry.sizeUk,
                         barcode = entry.barcode.trim(),
                         inward = entry.quantity.coerceAtLeast(0)
+                    )
+                )
+            }
+        }
+        if (toSave.isNotEmpty()) {
+            upsertSizes(toSave)
+        }
+    }
+
+    @Transaction
+    suspend fun commitStagedEntries(entries: List<StagedStockItem>) {
+        val toSave = mutableListOf<FootwearSizeEntity>()
+        for (entry in entries) {
+            val cleanArticle = entry.articleNumber.trim()
+            val cleanColor = entry.color.trim()
+            if (cleanArticle.isEmpty() || cleanColor.isEmpty() || entry.quantity <= 0) continue
+
+            val existing = findByKeyIgnoreCase(cleanArticle, cleanColor, entry.sizeUk)
+            if (existing != null) {
+                val updatedBarcode = entry.barcode.trim().ifBlank { existing.barcode }
+                toSave.add(
+                    existing.copy(
+                        inward = existing.inward + entry.quantity,
+                        barcode = updatedBarcode
+                    )
+                )
+            } else {
+                toSave.add(
+                    FootwearSizeEntity(
+                        articleNumber = cleanArticle,
+                        color = cleanColor,
+                        sizeUk = entry.sizeUk,
+                        barcode = entry.barcode.trim(),
+                        inward = entry.quantity
                     )
                 )
             }

@@ -6,7 +6,6 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ArticleColorGroup
-import com.example.data.BatchSizeInput
 import com.example.data.FootwearSizeEntity
 import com.example.data.InventoryRepository
 import com.example.data.LedgerMetadataEntity
@@ -14,7 +13,7 @@ import com.example.data.LedgerSnapshot
 import com.example.data.MonthlySummary
 import com.example.data.SizeKey
 import com.example.data.SoleCountDatabase
-import com.example.data.UK_SIZES
+import com.example.data.StagedStockItem
 import com.example.export.ExportFileResult
 import com.example.export.JsonBackupManager
 import com.example.export.ReportExporter
@@ -30,6 +29,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 enum class MainTab {
     STOCK, ADD_STOCK, MONTH_END
@@ -46,7 +46,6 @@ sealed interface ScannerMode {
     data object FloorLookup : ScannerMode
     data object AddStockLookup : ScannerMode
     data class LinkExistingSize(val key: SizeKey) : ScannerMode
-    data class BatchEntrySize(val sizeUk: Int) : ScannerMode
 }
 
 data class ArticleStockGroup(
@@ -55,7 +54,12 @@ data class ArticleStockGroup(
     val totalAvailable: Int,
     val totalSold: Int,
     val matchingSizesCount: Int
-)
+) {
+    val allItemsSorted: List<FootwearSizeEntity>
+        get() = colorGroups
+            .flatMap { it.sizesByUk.values }
+            .sortedWith(compareBy<FootwearSizeEntity>({ it.sizeUk }, { it.color.lowercase() }))
+}
 
 data class UndoBannerState(
     val id: Long,
@@ -64,21 +68,16 @@ data class UndoBannerState(
     val canUndo: Boolean = snapshot != null
 )
 
-data class BatchEntryState(
-    val isManualFormOpen: Boolean = false,
-    val articleNumber: String = "",
-    val color: String = "",
-    val selectedSizes: Set<Int> = emptySet(),
-    val quantities: Map<Int, Int> = UK_SIZES.associateWith { 0 },
-    val barcodes: Map<Int, String> = UK_SIZES.associateWith { "" },
-    val pendingBarcode: String = ""
+data class StagingState(
+    val entries: List<StagedStockItem> = emptyList(),
+    val draftArticle: String = "",
+    val draftSizeText: String = "",
+    val draftColor: String = "",
+    val draftBarcode: String = "",
+    val validationError: String? = null
 ) {
-    val hasArticle: Boolean get() = articleNumber.isNotBlank()
-    val hasColor: Boolean get() = color.isNotBlank()
-    val hasSize: Boolean get() = selectedSizes.isNotEmpty()
-    val hasAllDetails: Boolean get() = hasArticle && hasColor && hasSize
-    val totalPairsToAdd: Int
-        get() = selectedSizes.sumOf { quantities[it] ?: 0 }
+    val totalUniqueEntries: Int get() = entries.size
+    val totalQuantity: Int get() = entries.sumOf { it.quantity }
 }
 
 data class InventoryUiState(
@@ -86,7 +85,7 @@ data class InventoryUiState(
     val metadata: LedgerMetadataEntity = LedgerMetadataEntity.currentCalendarMonth(),
     val allSizes: List<FootwearSizeEntity> = emptyList(),
     val filteredArticleGroups: List<ArticleStockGroup> = emptyList(),
-    val expandedArticles: Set<String> = emptySet(),
+    val selectedArticleNumber: String? = null,
     val summary: MonthlySummary = MonthlySummary(),
     val searchQuery: String = "",
     val selectedFilter: StockFilter = StockFilter.ALL,
@@ -96,8 +95,10 @@ data class InventoryUiState(
     val unmappedBarcode: String? = null,
     val multiMatchCandidates: List<FootwearSizeEntity> = emptyList(),
     val undoBanner: UndoBannerState? = null,
-    val batchEntry: BatchEntryState = BatchEntryState(),
+    val staging: StagingState = StagingState(),
     val distinctArticles: List<String> = emptyList(),
+    val distinctSizes: List<Int> = emptyList(),
+    val distinctColors: List<String> = emptyList(),
     val isBusy: Boolean = false
 )
 
@@ -117,12 +118,12 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
     private val searchQueryFlow = MutableStateFlow("")
     private val selectedFilterFlow = MutableStateFlow(StockFilter.ALL)
     private val selectedSizeKeyFlow = MutableStateFlow<SizeKey?>(null)
-    private val expandedArticlesFlow = MutableStateFlow<Set<String>>(emptySet())
+    private val selectedArticleFlow = MutableStateFlow<String?>(null)
     private val scannerModeFlow = MutableStateFlow<ScannerMode?>(null)
     private val unmappedBarcodeFlow = MutableStateFlow<String?>(null)
     private val multiMatchCandidatesFlow = MutableStateFlow<List<FootwearSizeEntity>>(emptyList())
     private val undoBannerFlow = MutableStateFlow<UndoBannerState?>(null)
-    private val batchEntryFlow = MutableStateFlow(BatchEntryState())
+    private val stagingFlow = MutableStateFlow(StagingState())
     private val isBusyFlow = MutableStateFlow(false)
 
     private var undoTimerJob: Job? = null
@@ -132,12 +133,12 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
         val searchQuery: String,
         val selectedFilter: StockFilter,
         val selectedSizeKey: SizeKey?,
-        val expandedArticles: Set<String>,
+        val selectedArticle: String?,
         val scannerMode: ScannerMode?,
         val unmappedBarcode: String?,
         val multiMatchCandidates: List<FootwearSizeEntity>,
         val undoBanner: UndoBannerState?,
-        val batchEntry: BatchEntryState,
+        val staging: StagingState,
         val isBusy: Boolean
     )
 
@@ -147,34 +148,34 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             searchQueryFlow,
             selectedFilterFlow,
             selectedSizeKeyFlow,
-            expandedArticlesFlow
-        ) { tab, query, filter, key, expanded ->
-            listOf(tab, query, filter, key, expanded)
+            selectedArticleFlow
+        ) { tab, query, filter, key, selectedArticle ->
+            listOf(tab, query, filter, key, selectedArticle)
         },
         combine(
             scannerModeFlow,
             unmappedBarcodeFlow,
             multiMatchCandidatesFlow,
             undoBannerFlow,
-            combine(batchEntryFlow, isBusyFlow) { b, busy -> b to busy }
-        ) { scanner, unmapped, multi, undo, batchBusy ->
-            listOf(scanner, unmapped, multi, undo, batchBusy)
+            combine(stagingFlow, isBusyFlow) { s, busy -> s to busy }
+        ) { scanner, unmapped, multi, undo, stagingBusy ->
+            listOf(scanner, unmapped, multi, undo, stagingBusy)
         }
     ) { base, extras ->
         @Suppress("UNCHECKED_CAST")
-        val batchBusy = extras[4] as Pair<BatchEntryState, Boolean>
+        val stagingBusy = extras[4] as Pair<StagingState, Boolean>
         ControlState(
             activeTab = base[0] as MainTab,
             searchQuery = base[1] as String,
             selectedFilter = base[2] as StockFilter,
             selectedSizeKey = base[3] as SizeKey?,
-            expandedArticles = base[4] as Set<String>,
+            selectedArticle = base[4] as String?,
             scannerMode = extras[0] as ScannerMode?,
             unmappedBarcode = extras[1] as String?,
             multiMatchCandidates = extras[2] as List<FootwearSizeEntity>,
             undoBanner = extras[3] as UndoBannerState?,
-            batchEntry = batchBusy.first,
-            isBusy = batchBusy.second
+            staging = stagingBusy.first,
+            isBusy = stagingBusy.second
         )
     }
 
@@ -189,6 +190,11 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             query = controls.searchQuery,
             filter = controls.selectedFilter
         )
+        // If selected article is no longer in the filtered list (e.g. sold out or erased), reset cleanly
+        val activeSelectedArticle = controls.selectedArticle?.takeIf { sel ->
+            filteredArticleGroups.any { it.articleNumber == sel }
+        }
+
         val selectedEntity = controls.selectedSizeKey?.let { key ->
             allSizes.find {
                 it.articleNumber == key.articleNumber &&
@@ -210,13 +216,19 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
         val distinctArticles = allSizes.map { it.articleNumber }
             .distinct()
             .sortedWith(String.CASE_INSENSITIVE_ORDER)
+        val distinctSizes = allSizes.map { it.sizeUk }
+            .distinct()
+            .sorted()
+        val distinctColors = allSizes.map { it.color }
+            .distinctBy { it.lowercase() }
+            .sortedWith(String.CASE_INSENSITIVE_ORDER)
 
         InventoryUiState(
             activeTab = controls.activeTab,
             metadata = metadata,
             allSizes = allSizes,
             filteredArticleGroups = filteredArticleGroups,
-            expandedArticles = controls.expandedArticles,
+            selectedArticleNumber = activeSelectedArticle,
             summary = summary,
             searchQuery = controls.searchQuery,
             selectedFilter = controls.selectedFilter,
@@ -226,8 +238,10 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             unmappedBarcode = controls.unmappedBarcode,
             multiMatchCandidates = controls.multiMatchCandidates,
             undoBanner = controls.undoBanner,
-            batchEntry = controls.batchEntry,
+            staging = controls.staging,
             distinctArticles = distinctArticles,
+            distinctSizes = distinctSizes,
+            distinctColors = distinctColors,
             isBusy = controls.isBusy
         )
     }.stateIn(
@@ -248,28 +262,18 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
         selectedFilterFlow.value = filter
     }
 
-    fun toggleArticleExpanded(articleNumber: String) {
-        expandedArticlesFlow.update { current ->
-            if (articleNumber in current) current - articleNumber else current + articleNumber
-        }
+    fun selectArticle(articleNumber: String?) {
+        selectedArticleFlow.value = articleNumber
     }
 
     fun openAddStockForArticle(articleNumber: String) {
-        batchEntryFlow.value = BatchEntryState(
-            isManualFormOpen = true,
-            articleNumber = articleNumber,
-            color = "",
-            selectedSizes = emptySet()
-        )
+        stagingFlow.update {
+            it.copy(
+                draftArticle = articleNumber,
+                validationError = null
+            )
+        }
         activeTabFlow.value = MainTab.ADD_STOCK
-    }
-
-    fun toggleManualAddForm() {
-        batchEntryFlow.update { it.copy(isManualFormOpen = !it.isManualFormOpen) }
-    }
-
-    fun openManualAddForm() {
-        batchEntryFlow.update { it.copy(isManualFormOpen = true) }
     }
 
     fun openSizeSheet(item: FootwearSizeEntity) {
@@ -316,8 +320,8 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
                             val hit = matches.first()
                             activeTabFlow.value = MainTab.STOCK
                             selectedFilterFlow.value = StockFilter.ALL
-                            searchQueryFlow.value = "${hit.articleNumber} ${hit.color} ${hit.sizeUk}"
-                            expandedArticlesFlow.update { it + hit.articleNumber }
+                            searchQueryFlow.value = ""
+                            selectedArticleFlow.value = hit.articleNumber
                             selectedSizeKeyFlow.value = SizeKey(
                                 hit.articleNumber,
                                 hit.color,
@@ -328,7 +332,7 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
                             activeTabFlow.value = MainTab.STOCK
                             selectedFilterFlow.value = StockFilter.ALL
                             searchQueryFlow.value = code
-                            expandedArticlesFlow.update { it + matches.map { m -> m.articleNumber } }
+                            selectedArticleFlow.value = matches.first().articleNumber
                             multiMatchCandidatesFlow.value = matches
                         }
                         else -> {
@@ -343,49 +347,27 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
                     val matches = repository.findByBarcode(code)
                     if (matches.isNotEmpty()) {
                         val hit = matches.first()
-                        batchEntryFlow.value = BatchEntryState(
-                            isManualFormOpen = true,
-                            articleNumber = hit.articleNumber,
+                        stageOrIncrementItem(
+                            article = hit.articleNumber,
                             color = hit.color,
-                            selectedSizes = setOf(hit.sizeUk),
-                            quantities = UK_SIZES.associateWith { if (it == hit.sizeUk) 1 else 0 },
-                            barcodes = UK_SIZES.associateWith { if (it == hit.sizeUk) code else "" }
+                            sizeUk = hit.sizeUk,
+                            barcode = code
                         )
-                        showInfoBanner("Matched ${hit.articleNumber} UK ${hit.sizeUk} — tap + to add more")
+                        showInfoBanner("Staged ${hit.articleNumber} · UK ${hit.sizeUk} · ${hit.color}")
                     } else {
-                        batchEntryFlow.update { state ->
-                            state.copy(
-                                isManualFormOpen = true,
-                                pendingBarcode = code
+                        stagingFlow.update {
+                            it.copy(
+                                draftBarcode = code,
+                                validationError = null
                             )
                         }
-                        showInfoBanner("Scanned $code — enter article, color & size")
+                        showInfoBanner("Scanned $code — enter article, size & colour, then tap Add entry")
                     }
                 }
             }
 
             is ScannerMode.LinkExistingSize -> {
                 assignBarcodeToSize(mode.key, code, openSheetAfter = true)
-            }
-
-            is ScannerMode.BatchEntrySize -> {
-                batchEntryFlow.update { state ->
-                    val updatedBarcodes = state.barcodes.toMutableMap().apply {
-                        this[mode.sizeUk] = code
-                    }
-                    val updatedQty = state.quantities.toMutableMap().apply {
-                        if ((this[mode.sizeUk] ?: 0) == 0) {
-                            this[mode.sizeUk] = 1
-                        }
-                    }
-                    state.copy(
-                        isManualFormOpen = true,
-                        selectedSizes = state.selectedSizes + mode.sizeUk,
-                        barcodes = updatedBarcodes,
-                        quantities = updatedQty
-                    )
-                }
-                showInfoBanner("Linked $code to UK ${mode.sizeUk}")
             }
         }
     }
@@ -403,20 +385,15 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
     fun startAddStockWithUnmappedBarcode(sizeUk: Int) {
         val code = unmappedBarcodeFlow.value ?: return
         unmappedBarcodeFlow.value = null
-        batchEntryFlow.update { state ->
-            val barcodes = state.barcodes.toMutableMap().apply { this[sizeUk] = code }
-            val quantities = state.quantities.toMutableMap().apply {
-                if ((this[sizeUk] ?: 0) == 0) this[sizeUk] = 1
-            }
-            state.copy(
-                isManualFormOpen = true,
-                selectedSizes = state.selectedSizes + sizeUk,
-                barcodes = barcodes,
-                quantities = quantities
+        stagingFlow.update {
+            it.copy(
+                draftSizeText = sizeUk.toString(),
+                draftBarcode = code,
+                validationError = null
             )
         }
         activeTabFlow.value = MainTab.ADD_STOCK
-        showInfoBanner("Ready to add UK $sizeUk with barcode $code")
+        showInfoBanner("Ready to stage UK $sizeUk with barcode $code")
     }
 
     fun updateSizeBarcode(key: SizeKey, barcode: String) {
@@ -431,8 +408,8 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
                 if (openSheetAfter) {
                     activeTabFlow.value = MainTab.STOCK
                     selectedFilterFlow.value = StockFilter.ALL
-                    searchQueryFlow.value = "${key.articleNumber} ${key.color} ${key.sizeUk}"
-                    expandedArticlesFlow.update { it + key.articleNumber }
+                    searchQueryFlow.value = ""
+                    selectedArticleFlow.value = key.articleNumber
                     selectedSizeKeyFlow.value = key
                 }
                 showUndoBanner(
@@ -442,6 +419,150 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
     }
+
+    // --- Temporary Staging List Actions (Add Stock Tab) ---
+
+    fun updateDraftArticle(value: String) {
+        stagingFlow.update { it.copy(draftArticle = value, validationError = null) }
+    }
+
+    fun updateDraftSizeText(value: String) {
+        stagingFlow.update { it.copy(draftSizeText = value, validationError = null) }
+    }
+
+    fun updateDraftColor(value: String) {
+        stagingFlow.update { it.copy(draftColor = value, validationError = null) }
+    }
+
+    fun clearDraftBarcode() {
+        stagingFlow.update { it.copy(draftBarcode = "") }
+    }
+
+    fun addDraftEntryToStagingList() {
+        val current = stagingFlow.value
+        val cleanArticle = current.draftArticle.trim()
+        val cleanColor = current.draftColor.trim()
+        val parsedSize = parseManualSize(current.draftSizeText)
+
+        when {
+            cleanArticle.isEmpty() -> {
+                stagingFlow.update { it.copy(validationError = "Please enter an article number.") }
+                return
+            }
+            parsedSize == null -> {
+                stagingFlow.update {
+                    it.copy(validationError = "Select or enter a valid size number (e.g. 6, 9, 13, 42).")
+                }
+                return
+            }
+            cleanColor.isEmpty() -> {
+                stagingFlow.update { it.copy(validationError = "Please select or enter a colour.") }
+                return
+            }
+        }
+
+        val merged = stageOrIncrementItem(
+            article = cleanArticle,
+            color = cleanColor,
+            sizeUk = parsedSize,
+            barcode = current.draftBarcode.trim()
+        )
+        stagingFlow.update {
+            it.copy(
+                draftSizeText = "",
+                draftBarcode = "",
+                validationError = null
+            )
+        }
+        val msg = if (merged.quantity > 1) {
+            "Updated ${merged.articleNumber} · UK ${merged.sizeUk} · ${merged.color} → qty ${merged.quantity}"
+        } else {
+            "Added to temporary list: ${merged.articleNumber} · UK ${merged.sizeUk} · ${merged.color}"
+        }
+        showInfoBanner(msg)
+    }
+
+    private fun stageOrIncrementItem(
+        article: String,
+        color: String,
+        sizeUk: Int,
+        barcode: String
+    ): StagedStockItem {
+        lateinit var resultItem: StagedStockItem
+        stagingFlow.update { state ->
+            val existingIdx = state.entries.indexOfFirst { it.matchesKey(article, color, sizeUk) }
+            val nextEntries = if (existingIdx >= 0) {
+                val existing = state.entries[existingIdx]
+                val updated = existing.copy(
+                    quantity = (existing.quantity + 1).coerceAtMost(999),
+                    barcode = barcode.ifBlank { existing.barcode }
+                )
+                resultItem = updated
+                listOf(updated) + state.entries.filterIndexed { idx, _ -> idx != existingIdx }
+            } else {
+                val created = StagedStockItem(
+                    id = UUID.randomUUID().toString(),
+                    articleNumber = article,
+                    color = color,
+                    sizeUk = sizeUk,
+                    quantity = 1,
+                    barcode = barcode
+                )
+                resultItem = created
+                listOf(created) + state.entries
+            }
+            state.copy(entries = nextEntries, validationError = null)
+        }
+        return resultItem
+    }
+
+    fun adjustStagedQuantity(itemId: String, delta: Int) {
+        stagingFlow.update { state ->
+            val nextEntries = state.entries.map { item ->
+                if (item.id == itemId) {
+                    item.copy(quantity = (item.quantity + delta).coerceIn(1, 999))
+                } else {
+                    item
+                }
+            }
+            state.copy(entries = nextEntries)
+        }
+    }
+
+    fun removeStagedItem(itemId: String) {
+        stagingFlow.update { state ->
+            state.copy(entries = state.entries.filterNot { it.id == itemId })
+        }
+    }
+
+    fun commitStagedListToStock() {
+        val currentEntries = stagingFlow.value.entries
+        if (currentEntries.isEmpty()) {
+            stagingFlow.update {
+                it.copy(validationError = "Add at least one entry to the temporary list first.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            isBusyFlow.value = true
+            try {
+                val snapshot = repository.captureSnapshot()
+                repository.commitStagedEntries(currentEntries)
+                val totalPairs = currentEntries.sumOf { it.quantity }
+                val uniqueCount = currentEntries.size
+                stagingFlow.value = StagingState()
+                showUndoBanner(
+                    message = "Added $totalPairs pair${if (totalPairs == 1) "" else "s"} ($uniqueCount entr${if (uniqueCount == 1) "y" else "ies"}) to stock",
+                    snapshot = snapshot
+                )
+            } finally {
+                isBusyFlow.value = false
+            }
+        }
+    }
+
+    // --- Floor Actions (Stock Tab Bottom Sheet) ---
 
     fun sellOne(item: FootwearSizeEntity) {
         if (item.available <= 0) return
@@ -536,140 +657,6 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun updateBatchArticle(article: String) {
-        batchEntryFlow.update { it.copy(articleNumber = article) }
-    }
-
-    fun updateBatchColor(color: String) {
-        batchEntryFlow.update { it.copy(color = color) }
-    }
-
-    fun toggleBatchSize(sizeUk: Int) {
-        batchEntryFlow.update { state ->
-            val wasSelected = sizeUk in state.selectedSizes
-            val nextSizes = if (wasSelected) {
-                state.selectedSizes - sizeUk
-            } else {
-                state.selectedSizes + sizeUk
-            }
-            val nextBarcodes = state.barcodes.toMutableMap()
-            var nextPending = state.pendingBarcode
-            if (!wasSelected && state.pendingBarcode.isNotBlank() && nextBarcodes[sizeUk].isNullOrBlank()) {
-                nextBarcodes[sizeUk] = state.pendingBarcode
-                nextPending = ""
-            }
-            val nextQuantities = state.quantities.toMutableMap()
-            if (wasSelected) {
-                nextQuantities[sizeUk] = 0
-            }
-            state.copy(
-                selectedSizes = nextSizes,
-                quantities = nextQuantities,
-                barcodes = nextBarcodes,
-                pendingBarcode = nextPending
-            )
-        }
-    }
-
-    fun adjustBatchQuantity(sizeUk: Int, delta: Int) {
-        batchEntryFlow.update { state ->
-            val current = state.quantities[sizeUk] ?: 0
-            val next = (current + delta).coerceIn(0, 999)
-            state.copy(
-                selectedSizes = state.selectedSizes + sizeUk,
-                quantities = state.quantities.toMutableMap().apply { this[sizeUk] = next }
-            )
-        }
-    }
-
-    fun incrementAllSelectedBatchSizes() {
-        batchEntryFlow.update { state ->
-            if (state.selectedSizes.isEmpty()) return@update state
-            val updated = state.quantities.toMutableMap()
-            for (uk in state.selectedSizes) {
-                updated[uk] = ((updated[uk] ?: 0) + 1).coerceIn(0, 999)
-            }
-            state.copy(quantities = updated)
-        }
-    }
-
-    fun decrementAllSelectedBatchSizes() {
-        batchEntryFlow.update { state ->
-            if (state.selectedSizes.isEmpty()) return@update state
-            val updated = state.quantities.toMutableMap()
-            for (uk in state.selectedSizes) {
-                updated[uk] = ((updated[uk] ?: 0) - 1).coerceIn(0, 999)
-            }
-            state.copy(quantities = updated)
-        }
-    }
-
-    fun updateBatchBarcode(sizeUk: Int, barcode: String) {
-        batchEntryFlow.update { state ->
-            state.copy(
-                barcodes = state.barcodes.toMutableMap().apply { this[sizeUk] = barcode }
-            )
-        }
-    }
-
-    fun quickFillBatchUk6To10() {
-        batchEntryFlow.update { state ->
-            val updatedQty = state.quantities.toMutableMap()
-            for (uk in 6..10) {
-                updatedQty[uk] = (updatedQty[uk] ?: 0) + 1
-            }
-            state.copy(
-                selectedSizes = state.selectedSizes + (6..10),
-                quantities = updatedQty
-            )
-        }
-    }
-
-    fun resetBatchEntry() {
-        batchEntryFlow.value = BatchEntryState(isManualFormOpen = true)
-    }
-
-    fun saveBatchEntry() {
-        val current = batchEntryFlow.value
-        val cleanArticle = current.articleNumber.trim()
-        val cleanColor = current.color.trim()
-        if (cleanArticle.isEmpty() || cleanColor.isEmpty()) {
-            showInfoBanner("Enter both Article Number and Color.")
-            return
-        }
-        if (current.selectedSizes.isEmpty()) {
-            showInfoBanner("Select at least one UK size.")
-            return
-        }
-        val entries = current.selectedSizes.sorted().map { uk ->
-            BatchSizeInput(
-                sizeUk = uk,
-                quantity = current.quantities[uk] ?: 0,
-                barcode = current.barcodes[uk].orEmpty().trim()
-            )
-        }.filter { it.quantity > 0 || it.barcode.isNotBlank() }
-
-        if (entries.isEmpty()) {
-            showInfoBanner("Tap + to add at least 1 pair before saving.")
-            return
-        }
-
-        viewModelScope.launch {
-            val snapshot = repository.captureSnapshot()
-            repository.saveBatchEntry(cleanArticle, cleanColor, entries)
-            val totalAdded = entries.sumOf { it.quantity }
-            batchEntryFlow.value = BatchEntryState(isManualFormOpen = false)
-            activeTabFlow.value = MainTab.STOCK
-            selectedFilterFlow.value = StockFilter.ALL
-            searchQueryFlow.value = ""
-            expandedArticlesFlow.update { it + cleanArticle }
-            showUndoBanner(
-                message = "Saved +$totalAdded pairs to $cleanArticle ($cleanColor)",
-                snapshot = snapshot
-            )
-        }
-    }
-
     fun loadSampleStock() {
         viewModelScope.launch {
             val snapshot = repository.captureSnapshot()
@@ -686,6 +673,7 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             val snapshot = repository.captureSnapshot()
             val nextMeta = repository.performMonthEndRollover()
             selectedSizeKeyFlow.value = null
+            selectedArticleFlow.value = null
             showUndoBanner(
                 message = "Rolled over inventory to ${nextMeta.fullLabel()}",
                 snapshot = snapshot
@@ -698,7 +686,7 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             val snapshot = repository.captureSnapshot()
             repository.eraseAllData()
             selectedSizeKeyFlow.value = null
-            expandedArticlesFlow.value = emptySet()
+            selectedArticleFlow.value = null
             searchQueryFlow.value = ""
             selectedFilterFlow.value = StockFilter.ALL
             showUndoBanner(
@@ -897,7 +885,6 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             val article = key.first
             val color = key.second
 
-            // Strictly show only in-stock items for default ALL view (no out-of-stock colors/sizes)
             val eligibleItems = when (filter) {
                 StockFilter.ALL -> groupItems.filter { it.available > 0 }
                 StockFilter.LOW_OR_OUT -> groupItems.filter { it.available <= 1 }
@@ -935,7 +922,6 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             if (matchesQuery) {
-                // Only include eligible items inside the color group so out-of-stock sizes never appear
                 val itemsToShow = if (tokens.isNotEmpty() && matchedSizes.isNotEmpty()) {
                     eligibleItems.filter { it.sizeUk in matchedSizes }
                 } else {
@@ -971,6 +957,12 @@ class InventoryViewModel(application: Application) : AndroidViewModel(applicatio
     private fun parseUkSizeToken(token: String): Int? {
         val cleaned = token.removePrefix("uk").removePrefix("-").trim()
         val num = cleaned.toIntOrNull() ?: return null
-        return if (num in 5..12) num else null
+        return if (num in 1..60) num else null
+    }
+
+    private fun parseManualSize(raw: String): Int? {
+        val cleaned = raw.trim().uppercase().removePrefix("UK").trim()
+        val num = cleaned.toIntOrNull() ?: return null
+        return if (num in 1..60) num else null
     }
 }

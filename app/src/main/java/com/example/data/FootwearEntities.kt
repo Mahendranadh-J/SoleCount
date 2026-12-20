@@ -115,6 +115,21 @@ data class BatchSizeInput(
     val barcode: String
 )
 
+data class StagedStockItem(
+    val id: String,
+    val articleNumber: String,
+    val color: String,
+    val sizeUk: Int,
+    val quantity: Int,
+    val barcode: String = ""
+) {
+    fun matchesKey(article: String, colour: String, size: Int): Boolean {
+        return articleNumber.equals(article.trim(), ignoreCase = true) &&
+            color.equals(colour.trim(), ignoreCase = true) &&
+            sizeUk == size
+    }
+}
+
 data class ArticleColorGroup(
     val articleNumber: String,
     val color: String,

@@ -44,7 +44,7 @@ object JsonBackupManager {
         require(parsed.metadata.activeMonth in 1..12) {
             "Backup file has invalid active month."
         }
-        val normalized = parsed.items.filter { it.sizeUk in 5..12 && it.articleNumber.isNotBlank() && it.color.isNotBlank() }
+        val normalized = parsed.items.filter { it.sizeUk in 1..60 && it.articleNumber.isNotBlank() && it.color.isNotBlank() }
         return LedgerSnapshot(
             sizes = normalized,
             metadata = parsed.metadata

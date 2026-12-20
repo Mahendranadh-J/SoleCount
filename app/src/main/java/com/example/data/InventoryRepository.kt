@@ -109,6 +109,11 @@ class InventoryRepository(private val dao: FootwearDao) {
         }
     }
 
+    suspend fun commitStagedEntries(entries: List<StagedStockItem>) {
+        ensureInitializedMetadata()
+        dao.commitStagedEntries(entries)
+    }
+
     suspend fun performMonthEndRollover(): LedgerMetadataEntity {
         val currentMeta = ensureInitializedMetadata()
         val currentSizes = dao.getAllSizesOnce()
